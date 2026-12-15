@@ -1,0 +1,15 @@
+# build outputs and checkouts
+xous-core/
+app/target/
+app/gen/
+app/dist/
+app/ui/node_modules/
+vectors/check/target/
+**/__pycache__/
+.DS_Store
+
+# private working notes (not for the public repo unless the owner decides otherwise)
+CLAUDE.md
+AGENTS.md
+SUBMISSION.md
+pqsign.patch

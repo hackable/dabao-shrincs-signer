@@ -1,0 +1,7 @@
+[package]
+name = "shrincs-vector-check"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shrincs = { git = "https://github.com/yuvadm/shrincs", rev = "fa5eb85a664562efc74a50a99b69e4cdf71819ca" }

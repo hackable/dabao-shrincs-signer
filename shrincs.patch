@@ -1,0 +1,622 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index eec3589e..0d4ac1f3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1965,6 +1965,8 @@ dependencies = [
+  "log",
+  "num-derive 0.4.2",
+  "num-traits",
++ "sha2 0.10.8",
++ "shrincs",
+  "usb-bao1x",
+  "utralib 0.1.27",
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+@@ -6419,6 +6421,14 @@ dependencies = [
+  "xous-ipc 0.10.12 (registry+https://github.com/rust-lang/crates.io-index)",
+ ]
+ 
++[[package]]
++name = "shrincs"
++version = "0.2.0"
++source = "git+https://github.com/yuvadm/shrincs?rev=fa5eb85a664562efc74a50a99b69e4cdf71819ca#fa5eb85a664562efc74a50a99b69e4cdf71819ca"
++dependencies = [
++ "sha2 0.10.8",
++]
++
+ [[package]]
+ name = "signature"
+ version = "1.6.4"
+diff --git a/apps-dabao/dabao-console/Cargo.toml b/apps-dabao/dabao-console/Cargo.toml
+index dc9e56a2..cab3ac52 100644
+--- a/apps-dabao/dabao-console/Cargo.toml
++++ b/apps-dabao/dabao-console/Cargo.toml
+@@ -34,6 +34,10 @@ keystore = { path = "../../services/keystore", features = ["board-dabao"] }
+ base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+ crc32fast = "1.5.0"
+ 
++# SHRINCS post-quantum signatures (spec v0.2.0; checked against reference vectors in the repo's vectors/)
++shrincs = { git = "https://github.com/yuvadm/shrincs", rev = "fa5eb85a664562efc74a50a99b69e4cdf71819ca" }
++sha2 = { version = "0.10", default-features = false }
++
+ [features]
+ bao1x = ["utralib/bao1x", "usb-bao1x/bao1x", "aes/bao1x"]
+ board-dabao = [
+@@ -50,5 +54,7 @@ bio-wheel-test = ["bio-lib/c-colorwheel"]
+ ctap-bringup = []
+ extra-cmds = []
+ aestests = ["aes"]
++# Use a REAL application one-way counter for SHRINCS state (permanent increments). Owner approval required.
++shrincs-real-owc = []
+ 
+ default = []
+diff --git a/apps-dabao/dabao-console/src/cmds.rs b/apps-dabao/dabao-console/src/cmds.rs
+index 24de39b6..1df45c5f 100644
+--- a/apps-dabao/dabao-console/src/cmds.rs
++++ b/apps-dabao/dabao-console/src/cmds.rs
+@@ -102,6 +102,8 @@ mod touch;
+ use touch::*;
+ mod bio;
+ use bio::*;
++mod shrincs_cmd;
++use shrincs_cmd::*;
+ 
+ pub struct CmdEnv {
+     common_env: CommonEnv,
+@@ -116,6 +118,7 @@ pub struct CmdEnv {
+     ws2812_cmd: Ws2812,
+     touch_cmd: Touch,
+     bio: BioLoader,
++    shrincs: Shrincs,
+ }
+ impl CmdEnv {
+     pub fn new(xns: &xous_names::XousNames, echo: Arc<AtomicBool>) -> CmdEnv {
+@@ -147,6 +150,7 @@ impl CmdEnv {
+             ws2812_cmd: Ws2812::new(),
+             touch_cmd: Touch::new(),
+             bio: BioLoader::new(),
++            shrincs: Shrincs::new(),
+         }
+     }
+ 
+@@ -177,6 +181,7 @@ impl CmdEnv {
+             &mut self.ws2812_cmd,
+             &mut self.touch_cmd,
+             &mut self.bio,
++            &mut self.shrincs,
+         ];
+ 
+         if let Some(cmdline) = maybe_cmdline {
+diff --git a/apps-dabao/dabao-console/src/cmds/shrincs_cmd.rs b/apps-dabao/dabao-console/src/cmds/shrincs_cmd.rs
+new file mode 100644
+index 00000000..f843ed49
+--- /dev/null
++++ b/apps-dabao/dabao-console/src/cmds/shrincs_cmd.rs
+@@ -0,0 +1,528 @@
++// `shrincs` console command: SHRINCS (BIP 363, draft; bitcoin/bips PR #2407, spec v0.2.0) key generation
++// and counter-guarded stateful signing on the Baochip-1x.
++//
++// State rule (SHRINCS "On Managing State"): the counter is incremented and persisted BEFORE a
++// stateful signature is computed. If the increment fails or cannot be confirmed, signing aborts.
++// A power cut can therefore waste a one-time key, but never reuse one.
++//
++// Counter modes (fixed at build time):
++//   default            simulated counter in an RRAM app slot. Rewritable: for development only.
++//   shrincs-real-owc   a real application one-way counter (slot >= 128) via the keystore service.
++//                      Increments are permanent. Only enable with the owner's approval.
++//
++// Storage (keystore app data slots, 32 bytes each; BIO uses 0..123):
++//   200, 201  master seed (48 bytes, from the TRNG, written once). Plain RRAM on a developer-mode
++//             board: demo only, not secure storage.
++//   202       registry: magic "SHR3", number of keys, active key
++//   203       simulated counter (only in the default mode)
++//   210+i     key record i (up to 256): derivation version, counter base, public key fingerprint
++//
++// Many keys, one seed: key i is derived from the master seed, its index and its counter base, so
++// `shrincs keygen` adds a key and never deletes an older one (coins on old addresses stay
++// spendable). All keys share one counter. Each counter value is used for exactly one signature, and
++// key i only signs with leaf (counter - base_i), so no (key, leaf) pair can ever be used twice; keys
++// simply skip leaves while other keys sign.
++//
++// Base binding: the counter base is hashed into the key, so a tampered base (e.g. raised to make
++// used leaves look unused) yields a different key that cannot sign for the original public key. The
++// stored fingerprint lets the device detect this and refuse.
++//
++// The fixed self-test seed is a published test constant. It is never stored and never used for
++// stateful signing.
++use core::fmt::Write;
++
++use keystore::Keystore;
++use sha2::{Digest, Sha256};
++use shrincs::{SEED_SIZE, TreeStructure, keygen, sign, verify};
++use String;
++
++use crate::{CommonEnv, ShellCmdApi};
++
++const SLOT_SEED_A: usize = 200;
++const SLOT_SEED_B: usize = 201;
++const SLOT_META: usize = 202;
++#[cfg(not(feature = "shrincs-real-owc"))]
++const SLOT_SIM_COUNTER: usize = 203;
++const SLOT_KEYS: usize = 210;
++const MAX_KEYS: usize = 256;
++#[cfg(feature = "shrincs-real-owc")]
++const OWC_SLOT: usize = 200; // application one-way counter (keystore refuses slots < 128)
++
++const META_MAGIC: [u8; 4] = *b"SHR3"; // registry of seed-derived keys
++const META_MAGIC_V2: [u8; 4] = *b"SHR2"; // earlier single-key layout, migrated to key #0
++const REC_MAGIC: [u8; 4] = *b"SHK1";
++const TREE_DEPTH: u8 = 31; // unbalanced: 32 stateful signatures per key, 548..1031 bytes
++const CAPACITY: u32 = TREE_DEPTH as u32 + 1;
++const DEFAULT_CTX: &[u8] = b"bitcoin/tapscript"; // Hashcover OP_CHECKSHRINCS context
++#[cfg(not(feature = "shrincs-real-owc"))]
++const MODE: u8 = 1; // simulated
++#[cfg(feature = "shrincs-real-owc")]
++const MODE: u8 = 2; // real one-way counter
++
++// Self-test vector, generated with the official SHRINCS v0.2.0 reference (vectors/ in the repo).
++const TEST_SEED: &str = "83161c3922d5dfa5e9cb6acb6062f7260a9640f7f5c60fbbad559526a65dd15b000102030405060708090a0b0c0d0e0f";
++const TEST_PK: &str = "000102030405060708090a0b0c0d0e0fbcdabcc9a6ec6822c90a033485cad5686a6f812fe5c7d923de71da895c2491f8";
++const TEST_MSG: &str = "3eaa57dfea8901356f7325c7ec6688ddd886e675fd6d38f11a4b494891f43df4";
++const TEST_SIG: &str = "fef686bdd83d3eaee916ac603251f6f18601005b6ab7ce4514ec97927fc36273b7185e5d2fe5d38e5efbedc0697bc1c1bfc66afb538ccd63315c34782bbf40df26665aef3d71bcac3c1f9d2a6789603e91253fa461ca3fbb696c06456c5eed4b11267ee4922d1d106ed361c3fd9a74f9b5bd78ee3edb3a9ae422e11f9a6339f156859c79c96268698888de4047e5413722bcd879989630bbd54d5df07b2eb9774e2f97552d0dae0750914b62573c9395e6c49e972dd753c32ea0b6fa2def00e2827051be73bf86793cbdb1c70791406112eed3495086d4700ae5f091580c7bdf761da1ba202b9c47314fddd78cab4cdb3d2da63477bd5f5ed73f0fb899d17ca4562d8bb6d4b64450a95d337f51dc38bb61546ab85347b78dffcc64387fcc26531a2527ae898e0782966f70d988a8bd9724d6df35675942fcd4cb182a987d7199bd6c363b7fce82df0ebeecf4d321e462d34d880c7fcfac070fa837e4776a624f1e6875d1c429ebe398bf679bdacb4294dac0c23bddd49500b579aff46e94d68eaeb134ad6bb6b82c2b2a4af22eb91285a02e9d21302c4007f312a1a9222a4685ac5addad6fab2f10845b880dfe357fa3c3d6ef17e738db32355f6820eefab31ad1f579404b6a5f40f89e4d0a60a84c0b35a22c651bc9ebc3623af5388fe0ea5716d0a651fbb49613348d74c42734007b758e1495c235de3da3d2bb0274065e77d6acde2faaee8d19efd7a443a9b3bbd14ce641c70ada7af5c9077f130523622d161ba00b";
++
++fn to_hex(b: &[u8]) -> String {
++    let mut s = String::with_capacity(b.len() * 2);
++    for x in b {
++        write!(s, "{:02x}", x).unwrap();
++    }
++    s
++}
++
++/// The console drops output beyond about 1 KB per print, so long values are printed as numbered
++/// lines of 64 bytes, one print each: `SHRINCS <tag>LEN <n>` then `SHRINCS <tag> <i> <hex>`.
++/// The host joins them in order and checks the length.
++fn print_hex_lines(env: &CommonEnv, tag: &str, b: &[u8]) {
++    println!("SHRINCS {}LEN {}", tag, b.len());
++    for (i, chunk) in b.chunks(64).enumerate() {
++        println!("SHRINCS {} {} {}", tag, i, to_hex(chunk));
++        env.ticktimer.sleep_ms(5).ok();
++    }
++}
++
++fn from_hex(s: &str) -> Option<Vec<u8>> {
++    if s.len() % 2 != 0 {
++        return None;
++    }
++    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
++}
++
++/// One key's record. `derivation` 1 = the original single-key formula (migrated key #0),
++/// 2 = seed + index + base.
++#[derive(Clone, Copy)]
++struct KeyRecord {
++    derivation: u8,
++    base: u32,
++    fingerprint: [u8; 16],
++}
++
++impl KeyRecord {
++    fn to_slot(&self) -> [u8; 32] {
++        let mut d = [0u8; 32];
++        d[0..4].copy_from_slice(&REC_MAGIC);
++        d[4] = self.derivation;
++        d[5] = MODE;
++        d[6] = 0; // shape: unbalanced
++        d[7] = TREE_DEPTH;
++        d[8..12].copy_from_slice(&self.base.to_le_bytes());
++        d[16..32].copy_from_slice(&self.fingerprint);
++        d
++    }
++
++    fn from_slot(d: &[u8; 32]) -> Result<Self, String> {
++        if d[0..4] != REC_MAGIC {
++            return Err("key record missing or corrupt".into());
++        }
++        if d[5] != MODE {
++            return Err("key was made with a different counter mode: state uncertain, refusing".into());
++        }
++        if d[6] != 0 || d[7] != TREE_DEPTH {
++            return Err("key record has an unexpected tree shape".into());
++        }
++        let mut fingerprint = [0u8; 16];
++        fingerprint.copy_from_slice(&d[16..32]);
++        Ok(KeyRecord { derivation: d[4], base: u32::from_le_bytes([d[8], d[9], d[10], d[11]]), fingerprint })
++    }
++}
++
++/// Derives key `index`'s 48-byte SHRINCS keygen seed from the master seed and its counter base.
++fn derive_seed(master: &[u8; SEED_SIZE], index: u32, rec: &KeyRecord) -> [u8; SEED_SIZE] {
++    let mut out = [0u8; SEED_SIZE];
++    for (i, part) in out.chunks_mut(32).enumerate() {
++        let mut h = Sha256::new();
++        h.update(b"dabao-shrincs/seed/v1");
++        h.update([i as u8, MODE]);
++        h.update(master);
++        h.update(rec.base.to_le_bytes());
++        if rec.derivation >= 2 {
++            h.update(b"/key");
++            h.update(index.to_le_bytes());
++        }
++        let d = h.finalize();
++        part.copy_from_slice(&d[..part.len()]);
++    }
++    out
++}
++
++#[derive(Clone, Copy)]
++struct Registry {
++    count: usize,
++    active: usize,
++}
++
++struct Key {
++    index: usize,
++    secret: [u8; 82],
++    public: [u8; 48],
++    base: u32,
++}
++
++pub struct Shrincs {
++    store: Keystore,
++    key: Option<Key>,
++}
++
++impl Shrincs {
++    pub fn new() -> Self {
++        let xns = xous_names::XousNames::new().unwrap();
++        Shrincs { store: Keystore::new(&xns), key: None }
++    }
++
++    fn read_slot(&self, i: usize) -> Result<[u8; 32], String> {
++        self.store.read_app_key(i).map_err(|e| format!("slot {} read failed: {:?}", i, e))
++    }
++
++    fn write_slot(&self, i: usize, d: &[u8; 32]) -> Result<(), String> {
++        self.store.write_app_key(i, d).map_err(|e| format!("slot {} write failed: {:?}", i, e))?;
++        if &self.read_slot(i)? != d {
++            return Err(format!("slot {} write did not read back", i));
++        }
++        Ok(())
++    }
++
++    #[cfg(not(feature = "shrincs-real-owc"))]
++    fn counter_get(&self) -> Result<u32, String> {
++        let d = self.read_slot(SLOT_SIM_COUNTER)?;
++        Ok(u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
++    }
++
++    #[cfg(not(feature = "shrincs-real-owc"))]
++    fn counter_inc(&self) -> Result<(), String> {
++        let v = self.counter_get()?.checked_add(1).ok_or("counter overflow")?;
++        let mut d = [0u8; 32];
++        d[..4].copy_from_slice(&v.to_le_bytes());
++        self.write_slot(SLOT_SIM_COUNTER, &d)
++    }
++
++    #[cfg(feature = "shrincs-real-owc")]
++    fn counter_get(&self) -> Result<u32, String> {
++        self.store.get_owc(OWC_SLOT).map_err(|e| format!("one-way counter read failed: {:?}", e))
++    }
++
++    #[cfg(feature = "shrincs-real-owc")]
++    fn counter_inc(&self) -> Result<(), String> {
++        // safety: OWC_SLOT is a fixed application slot (>= 128); the keystore refuses system slots.
++        unsafe { self.store.inc_owc(OWC_SLOT) }.map_err(|e| format!("one-way counter increment failed: {:?}", e))
++    }
++
++    fn write_meta(&self, reg: Registry) -> Result<(), String> {
++        let mut m = [0u8; 32];
++        m[0..4].copy_from_slice(&META_MAGIC);
++        m[4..6].copy_from_slice(&(reg.count as u16).to_le_bytes());
++        m[6..8].copy_from_slice(&(reg.active as u16).to_le_bytes());
++        self.write_slot(SLOT_META, &m)
++    }
++
++    /// Reads the key registry, migrating the earlier single-key layout to key #0 if found.
++    fn registry(&self) -> Result<Option<Registry>, String> {
++        let m = self.read_slot(SLOT_META)?;
++        if m[0..4] == META_MAGIC {
++            let count = u16::from_le_bytes([m[4], m[5]]) as usize;
++            let active = u16::from_le_bytes([m[6], m[7]]) as usize;
++            if count == 0 || count > MAX_KEYS || active >= count {
++                return Err("key registry corrupt: refusing".into());
++            }
++            return Ok(Some(Registry { count, active }));
++        }
++        if m[0..4] == META_MAGIC_V2 {
++            if m[4] != 0 || m[5] != TREE_DEPTH || m[6] != MODE {
++                return Err("stored key has an unexpected shape or counter mode: refusing".into());
++            }
++            let mut fingerprint = [0u8; 16];
++            fingerprint.copy_from_slice(&m[16..32]);
++            let rec = KeyRecord { derivation: 1, base: u32::from_le_bytes([m[8], m[9], m[10], m[11]]), fingerprint };
++            self.write_slot(SLOT_KEYS, &rec.to_slot())?;
++            let reg = Registry { count: 1, active: 0 };
++            self.write_meta(reg)?;
++            return Ok(Some(reg));
++        }
++        Ok(None)
++    }
++
++    fn master_seed(&self) -> Result<[u8; SEED_SIZE], String> {
++        let a = self.read_slot(SLOT_SEED_A)?;
++        let b = self.read_slot(SLOT_SEED_B)?;
++        let mut seed = [0u8; SEED_SIZE];
++        seed[..32].copy_from_slice(&a);
++        seed[32..].copy_from_slice(&b[..16]);
++        Ok(seed)
++    }
++
++    fn record(&self, index: usize) -> Result<KeyRecord, String> {
++        KeyRecord::from_slot(&self.read_slot(SLOT_KEYS + index)?)
++    }
++
++    fn load_key(&mut self) -> Result<(), String> {
++        let reg = self.registry()?.ok_or("no key stored: run `shrincs keygen`")?;
++        if self.key.as_ref().map(|k| k.index) == Some(reg.active) {
++            return Ok(());
++        }
++        let rec = self.record(reg.active)?;
++        let master = self.master_seed()?;
++        let kp = keygen(&derive_seed(&master, reg.active as u32, &rec), TreeStructure::Unbalanced { depth: TREE_DEPTH })
++            .map_err(|e| format!("keygen failed: {:?}", e))?;
++        if kp.public[..16] != rec.fingerprint {
++            return Err("stored key data does not reproduce its public key (tampered or corrupt): refusing".into());
++        }
++        self.key = Some(Key { index: reg.active, secret: kp.secret, public: kp.public, base: rec.base });
++        Ok(())
++    }
++
++    /// Adds a new key and makes it active. Earlier keys are kept.
++    fn cmd_keygen(&mut self, env: &mut CommonEnv) -> Result<String, String> {
++        let reg = self.registry()?;
++        let master = match reg {
++            Some(_) => self.master_seed()?,
++            None => {
++                // First key on this board: create the master seed from the TRNG.
++                let mut words = [0u32; SEED_SIZE / 4];
++                env.trng.fill_buf(&mut words).map_err(|e| format!("TRNG failed: {:?}", e))?;
++                let mut seed = [0u8; SEED_SIZE];
++                for (chunk, w) in seed.chunks_mut(4).zip(words.iter()) {
++                    chunk.copy_from_slice(&w.to_le_bytes());
++                }
++                let mut a = [0u8; 32];
++                a.copy_from_slice(&seed[..32]);
++                let mut b = [0u8; 32];
++                b[..16].copy_from_slice(&seed[32..]);
++                self.write_slot(SLOT_SEED_A, &a)?;
++                self.write_slot(SLOT_SEED_B, &b)?;
++                seed
++            }
++        };
++        let count = reg.map(|r| r.count).unwrap_or(0);
++        if count >= MAX_KEYS {
++            return Err(format!("all {} key slots used", MAX_KEYS));
++        }
++        // A new key starts at the current counter value; the base is bound into the key.
++        let base = self.counter_get()?;
++        let mut rec = KeyRecord { derivation: 2, base, fingerprint: [0u8; 16] };
++        let t0 = env.ticktimer.elapsed_ms();
++        let kp = keygen(&derive_seed(&master, count as u32, &rec), TreeStructure::Unbalanced { depth: TREE_DEPTH })
++            .map_err(|e| format!("keygen failed: {:?}", e))?;
++        let ms = env.ticktimer.elapsed_ms() - t0;
++        rec.fingerprint.copy_from_slice(&kp.public[..16]);
++        // Commit order: write the record, then the registry that points to it.
++        self.write_slot(SLOT_KEYS + count, &rec.to_slot())?;
++        self.write_meta(Registry { count: count + 1, active: count })?;
++        self.key = Some(Key { index: count, secret: kp.secret, public: kp.public, base });
++        Ok(format!(
++            "SHRINCS PUBKEY {}\nkey #{} added and active ({} keys; earlier keys kept). keygen {} ms, unbalanced depth {}, {} stateful signatures, counter base {}",
++            to_hex(&kp.public),
++            count,
++            count + 1,
++            ms,
++            TREE_DEPTH,
++            CAPACITY,
++            base
++        ))
++    }
++
++    /// Lists all keys with their usage. One print per key (the console drops long prints).
++    fn cmd_keys(&mut self) -> Result<String, String> {
++        let reg = self.registry()?.ok_or("no key stored: run `shrincs keygen`")?;
++        let counter = self.counter_get()?;
++        for i in 0..reg.count {
++            let rec = self.record(i)?;
++            let used = counter.saturating_sub(rec.base).min(CAPACITY);
++            println!(
++                "SHRINCS KEY {} fp {} base {} used {} left {}{}",
++                i,
++                to_hex(&rec.fingerprint),
++                rec.base,
++                used,
++                CAPACITY - used,
++                if i == reg.active { " active" } else { "" }
++            );
++        }
++        Ok(format!("{} keys, key #{} active (switch with `shrincs use <n>`)", reg.count, reg.active))
++    }
++
++    /// Makes an existing key active.
++    fn cmd_use(&mut self, arg: Option<&str>) -> Result<String, String> {
++        let reg = self.registry()?.ok_or("no key stored: run `shrincs keygen`")?;
++        let n: usize = arg.and_then(|a| a.parse().ok()).ok_or("usage: shrincs use <key number>")?;
++        if n >= reg.count {
++            return Err(format!("no key #{} ({} keys)", n, reg.count));
++        }
++        self.write_meta(Registry { count: reg.count, active: n })?;
++        self.load_key()?;
++        let k = self.key.as_ref().unwrap();
++        Ok(format!("SHRINCS PUBKEY {}
++key #{} active", to_hex(&k.public), k.index))
++    }
++
++    fn cmd_sign(&mut self, env: &mut CommonEnv, msg_hex: Option<&str>, ctx: &[u8], pause_ms: usize) -> Result<String, String> {
++        let msg = from_hex(msg_hex.ok_or("usage: shrincs sign <hex message> [ctx|none]")?)
++            .ok_or("message must be hex")?;
++        if msg.is_empty() || msg.len() > 1024 {
++            return Err("message must be 1..1024 bytes".into());
++        }
++        self.load_key()?;
++        let (base, secret, public) = {
++            let k = self.key.as_ref().unwrap();
++            (k.base, k.secret, k.public)
++        };
++        let before = self.counter_get()?;
++        if before < base {
++            return Err("counter is below the key's base: state uncertain, refusing".into());
++        }
++        let index = before - base;
++        if index >= CAPACITY {
++            return Err(format!("all {} stateful signatures used: refusing (stateless path: `shrincs signsl`)", CAPACITY));
++        }
++        // 1. Persist the increment BEFORE computing the signature.
++        self.counter_inc()?;
++        let after = self.counter_get()?;
++        if after != before + 1 {
++            return Err(format!("counter increment not confirmed ({} -> {}): aborting", before, after));
++        }
++        if pause_ms > 0 {
++            // Demo only (`signslow`): the counter is already committed. Cutting power now wastes
++            // this one-time key; the next signature uses the next one.
++            println!("SHRINCS counter committed ({} -> {}); signing leaf {} in {} s: pull the cable now to test", before, after, index, pause_ms / 1000);
++            env.ticktimer.sleep_ms(pause_ms).ok();
++        }
++        // 2. Sign with the one-time key the old counter value selected.
++        let t0 = env.ticktimer.elapsed_ms();
++        let sig = sign(&msg, ctx, &secret, Some(index as u64), None).map_err(|e| format!("sign failed: {:?}", e))?;
++        let t1 = env.ticktimer.elapsed_ms();
++        // 3. Verify on the device before releasing the signature.
++        if !verify(&msg, sig.as_bytes(), ctx, &public) {
++            return Err("on-device verification FAILED: signature withheld".into());
++        }
++        let t2 = env.ticktimer.elapsed_ms();
++        print_hex_lines(env, "SIG", sig.as_bytes());
++        Ok(format!(
++            "stateful leaf {} of {}, counter {} -> {}, {} bytes, sign {} ms, verify {} ms, ctx \"{}\"",
++            index,
++            CAPACITY,
++            before,
++            after,
++            sig.len(),
++            t1 - t0,
++            t2 - t1,
++            core::str::from_utf8(ctx).unwrap_or("?")
++        ))
++    }
++
++    fn cmd_sign_stateless(&mut self, env: &mut CommonEnv, msg_hex: Option<&str>, ctx: &[u8]) -> Result<String, String> {
++        let msg = from_hex(msg_hex.ok_or("usage: shrincs signsl <hex message> [ctx|none]")?)
++            .ok_or("message must be hex")?;
++        if msg.is_empty() || msg.len() > 1024 {
++            return Err("message must be 1..1024 bytes".into());
++        }
++        self.load_key()?;
++        let (secret, public) = {
++            let k = self.key.as_ref().unwrap();
++            (k.secret, k.public)
++        };
++        let mut words = [0u32; 4];
++        env.trng.fill_buf(&mut words).map_err(|e| format!("TRNG failed: {:?}", e))?;
++        let mut opt_rand = [0u8; 16];
++        for (chunk, w) in opt_rand.chunks_mut(4).zip(words.iter()) {
++            chunk.copy_from_slice(&w.to_le_bytes());
++        }
++        let t0 = env.ticktimer.elapsed_ms();
++        let sig = sign(&msg, ctx, &secret, None, Some(&opt_rand)).map_err(|e| format!("sign failed: {:?}", e))?;
++        let t1 = env.ticktimer.elapsed_ms();
++        if !verify(&msg, sig.as_bytes(), ctx, &public) {
++            return Err("on-device verification FAILED: signature withheld".into());
++        }
++        let t2 = env.ticktimer.elapsed_ms();
++        print_hex_lines(env, "SIG", sig.as_bytes());
++        Ok(format!(
++            "stateless, {} bytes, sign {} ms, verify {} ms, ctx \"{}\"",
++            sig.len(),
++            t1 - t0,
++            t2 - t1,
++            core::str::from_utf8(ctx).unwrap_or("?")
++        ))
++    }
++
++    fn cmd_status(&mut self) -> Result<String, String> {
++        let counter = self.counter_get()?;
++        let mode = if MODE == 2 { "REAL one-way counter" } else { "simulated counter (development)" };
++        match self.load_key() {
++            Ok(()) => {
++                let count = self.registry()?.map(|r| r.count).unwrap_or(0);
++                let k = self.key.as_ref().unwrap();
++                let used = counter.saturating_sub(k.base).min(CAPACITY);
++                Ok(format!(
++                    "SHRINCS PUBKEY {}\nSHRINCS ACTIVE {} of {}\n{}: value {}, key base {}, used {} of {}, left {}",
++                    to_hex(&k.public),
++                    k.index,
++                    count,
++                    mode,
++                    counter,
++                    k.base,
++                    used,
++                    CAPACITY,
++                    CAPACITY - used
++                ))
++            }
++            Err(e) => Ok(format!("{}: value {}\n{}", mode, counter, e)),
++        }
++    }
++
++    fn cmd_selftest(&mut self, env: &mut CommonEnv) -> Result<String, String> {
++        let seed: [u8; SEED_SIZE] = from_hex(TEST_SEED).unwrap().try_into().unwrap();
++        let msg = from_hex(TEST_MSG).unwrap();
++        let t0 = env.ticktimer.elapsed_ms();
++        let kp = keygen(&seed, TreeStructure::Unbalanced { depth: TREE_DEPTH })
++            .map_err(|e| format!("keygen failed: {:?}", e))?;
++        let t1 = env.ticktimer.elapsed_ms();
++        let sig = sign(&msg, DEFAULT_CTX, &kp.secret, Some(0), None).map_err(|e| format!("sign failed: {:?}", e))?;
++        let t2 = env.ticktimer.elapsed_ms();
++        let ok_verify = verify(&msg, sig.as_bytes(), DEFAULT_CTX, &kp.public);
++        let t3 = env.ticktimer.elapsed_ms();
++        let ok_pk = to_hex(&kp.public) == TEST_PK;
++        let ok_sig = to_hex(sig.as_bytes()) == TEST_SIG;
++        Ok(format!(
++            "selftest (fixed test seed, NOT a real key; no state used)\n  pubkey matches reference: {}\n  signature matches reference: {} ({} bytes)\n  verifies: {}\n  keygen {} ms, sign {} ms, verify {} ms\n{}",
++            ok_pk,
++            ok_sig,
++            sig.len(),
++            ok_verify,
++            t1 - t0,
++            t2 - t1,
++            t3 - t2,
++            if ok_pk && ok_sig && ok_verify { "SELFTEST PASS" } else { "SELFTEST FAIL" }
++        ))
++    }
++}
++
++impl<'a> ShellCmdApi<'a> for Shrincs {
++    cmd_api!(shrincs);
++
++    fn process(&mut self, args: String, env: &mut CommonEnv) -> Result<Option<String>, xous::Error> {
++        let help = "shrincs [selftest | keygen | keys | use <n> | status | sign <hex> [ctx|none] | signslow <hex> [ctx|none] | signsl <hex> [ctx|none]]";
++        let mut tokens = args.split_whitespace();
++        let sub = tokens.next();
++        let arg1 = tokens.next();
++        let ctx: Vec<u8> = match tokens.next() {
++            None => DEFAULT_CTX.to_vec(),
++            Some("none") => Vec::new(),
++            Some(c) => c.as_bytes().to_vec(),
++        };
++        let result = match sub {
++            Some("selftest") => self.cmd_selftest(env),
++            Some("keygen") => self.cmd_keygen(env),
++            Some("status") => self.cmd_status(),
++            Some("keys") => self.cmd_keys(),
++            Some("use") => self.cmd_use(arg1),
++            Some("sign") => self.cmd_sign(env, arg1, &ctx, 0),
++            Some("signslow") => self.cmd_sign(env, arg1, &ctx, 5000),
++            Some("signsl") => self.cmd_sign_stateless(env, arg1, &ctx),
++            _ => Ok(help.to_string()),
++        };
++        Ok(Some(match result {
++            Ok(s) => s,
++            Err(e) => format!("SHRINCS ERROR {}", e),
++        }))
++    }
++}

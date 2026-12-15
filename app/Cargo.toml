@@ -1,0 +1,25 @@
+[package]
+name = "dabao-shrincs-signer"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop companion for the Dabao SHRINCS signer: detect the board, generate keys and sign on the device, verify on the host."
+license = "MIT OR Apache-2.0"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4"
+# Same SHRINCS crate and commit as the firmware; checked against the reference vectors in ../vectors.
+shrincs = { git = "https://github.com/yuvadm/shrincs", rev = "fa5eb85a664562efc74a50a99b69e4cdf71819ca" }
+# Bitcoin side: P2MR (BIP 360) addresses for OP_CHECKSHRINCS keys, and read-only SHRINCSnet explorer lookups.
+sha2 = "0.10"
+bech32 = "0.11"
+ureq = { version = "2", features = ["json"] }
+qrcode = "0.14"
+
+[profile.release]
+strip = true
